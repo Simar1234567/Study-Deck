@@ -363,24 +363,42 @@ test('Cram retry feedback and waiting plans survive a mode switch and JSON backu
  assert.equal(run("newestBookmark(imported,'all').session.drafts.name"),'other mode');
 });
 
-test('Cram covers 90 unique cards before repeating, then retries only missed answer parts',()=>{
+test('Cram retries missed parts early and reaches the last of 90 cards without a repeat backlog',()=>{
  const run=setup();
- run(`d.cards=Array.from({length:90},(_,i)=>({id:'c'+i,name:'A',action:'lift;rotate'})); const exam=t+DAY;
-  session=createCramSession(d,exam,120,t);
-  for(let i=0;i<90;i++){
-   const card=d.cards.find(card=>card.id===session.queue[0]);
-   if(session.history.includes(card.id))throw Error('Repeated before complete coverage');
-   const miss=i===0;
-   const fields=[{key:'name',expected:'A',correct:true},{key:'action',expected:'lift;rotate',correct:!miss,parts:[{expected:'lift',correct:true},{expected:'rotate',correct:!miss}]}];
-   recordReview(d,card,fields,t+(i+1)*2000);
-   advanceCram(d,card,fields,t+(i+1)*2000);
+ run(`d.cards=Array.from({length:90},(_,i)=>({id:'c'+i,name:'A',action:'lift;rotate'}));
+  session=createCramSession(d,t+DAY,120,t);
+  const first=d.cards[0];
+  const results=[{key:'name',expected:'A',correct:true},{key:'action',expected:'lift;rotate',correct:false,parts:[{expected:'lift',correct:true},{expected:'rotate',correct:false}]}];
+  advanceCram(d,first,results,t+2000);
+  for(let i=1;i<=3;i++)advanceCram(d,d.cards[i],[{key:'name',correct:true}],t+(i+1)*2000);`);
+ assert.equal(run('session.queue[0]'),'c0');
+ assert.deepEqual(JSON.parse(run('JSON.stringify(cramFieldTargets(session,first))')),{action:['rotate']});
+ run(`advanceCram(d,first,[{key:'action',expected:'rotate',correct:true}],t+10000);
+  for(let i=4;i<90;i++){
+   if(session.queue[0]!==d.cards[i].id)throw Error('Unexpected repeat delayed coverage');
+   advanceCram(d,d.cards[i],[{key:'name',correct:true}],t+(i+2)*2000);
   }`);
- assert.equal(run('session.history.length'),90);
- assert.equal(run('session.queue[0]'),run('session.history[0]'));
- assert.deepEqual(JSON.parse(run('JSON.stringify(cramFieldTargets(session,d.cards[0]))')),{action:['rotate']});
- run("advanceCram(d,d.cards[0],[{key:'action',expected:'rotate',correct:true}],t+182000)");
- assert.ok(run("!session.cram.entries.c0.weak&&session.cram.entries.c0.followUp"));
- assert.equal(run('session.correct'),90);
+ assert.equal(run('new Set(session.history).size'),90);
+ assert.equal(run('session.completed'),91);
+ assert.ok(run("session.cram.entries.c0.followUp"));
+});
+
+test('Cram keeps at least four first attempts between retries while unseen cards remain',()=>{
+ const run=setup();
+ run(`d.cards=Array.from({length:90},(_,i)=>({id:'c'+i,name:'A'}));
+  session=createCramSession(d,t+DAY,120,t);
+  let firstAttempts=0,sinceRetry=0,repeats=0;
+  while(firstAttempts<90){
+   if(session.completed>114)throw Error('Too many retries before covering the deck');
+   const card=d.cards.find(item=>item.id===session.queue[0]);
+   if(session.cram.entries[card.id]){
+    if(sinceRetry<4)throw Error('Retry arrived too early');
+    sinceRetry=0;repeats++;
+   }else{firstAttempts++;sinceRetry++}
+   advanceCram(d,card,[{key:'name',correct:false}],t+(session.completed+1)*2000);
+  }`);
+ assert.equal(run('firstAttempts'),90);
+ assert.ok(run('repeats>0 && repeats<=22'));
 });
 
 test('Cram stops for the time budget and resumes intact after backup ID remapping',()=>{
