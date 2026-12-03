@@ -352,6 +352,7 @@ test('Cram retry feedback and waiting plans survive a mode switch and JSON backu
  `);
  assert.equal(run("retry.feedback.fields.map(f=>f.key).join()"),'origin');
  assert.equal(run("retry.feedback.fields[0].entered"),'C');
+ assert.deepEqual(JSON.parse(run("JSON.stringify(studyPromptFields(c,d,'all',retry.session).map(([key,,answer])=>[key,answer]))")),[['name','A'],['action','B'],['origin','C']]);
  run(`
   session=retry.session;session.queue=[];stageStudyBookmark();
   const imported=importDeckObject(JSON.parse(JSON.stringify(d)))[0];
@@ -373,6 +374,8 @@ test('Cram retries missed parts early and reaches the last of 90 cards without a
   for(let i=1;i<=3;i++)advanceCram(d,d.cards[i],[{key:'name',correct:true}],t+(i+1)*2000);`);
  assert.equal(run('session.queue[0]'),'c0');
  assert.deepEqual(JSON.parse(run('JSON.stringify(cramFieldTargets(session,first))')),{action:['rotate']});
+ run("d.labels={}");
+ assert.deepEqual(JSON.parse(run("JSON.stringify(studyPromptFields(first,d).map(([key,,answer])=>[key,answer]))")),[['name','A'],['action','lift;rotate']]);
  run(`advanceCram(d,first,[{key:'action',expected:'rotate',correct:true}],t+10000);
   for(let i=4;i<90;i++){
    if(session.queue[0]!==d.cards[i].id)throw Error('Unexpected repeat delayed coverage');
