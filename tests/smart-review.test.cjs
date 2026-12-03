@@ -291,3 +291,140 @@ test('groups require a clean round, and the final smaller group completes',()=>{
  run("for(let i=0;i<5;i++)advanceStudyGroup({id:session.queue[0]},true)");assert.equal(run('session.queue.join()'),'f,g');
  run("advanceStudyGroup({id:'f'},true);advanceStudyGroup({id:'g'},true)");assert.equal(run('session.queue.length'),0);
 });
+
+test('mode bookmarks migrate the legacy position and preserve drafts, completion and shared progress',()=>{
+ const run=setup();
+ run(`
+  d.id='deck';d.labels={};decks=[d];activeDeckId=d.id;
+  d.progress.x={state:'well_known',attempts:7};
+  const legacy={schema:1,deckId:d.id,savedAt:10,session:{
+   kind:'learn',queue:['x'],drafts:{name:'whole-deck draft'},scope:'all'
+  }};
+  d.studySession=legacy;
+  session={kind:'flip',queue:['x'],drafts:{},shown:true};stageStudyBookmark();
+  session={kind:'streak',queue:['x'],drafts:{name:'group draft'},group:{ids:['x'],index:0,failed:false,round:1}};
+  stageStudyBookmark();
+ `);
+ assert.equal(run("restoredStudyState(d,newestBookmark(d,'learn')).session.drafts.name"),'whole-deck draft');
+ assert.equal(run("restoredStudyState(d,newestBookmark(d,'flip')).session.shown"),true);
+ assert.equal(run("restoredStudyState(d,newestBookmark(d,'streak')).session.drafts.name"),'group draft');
+ run("session.queue=[];stageStudyBookmark()");
+ assert.equal(run("hasStudyBookmark(d,'streak')"),false);
+ assert.equal(run("hasStudyBookmark(d,'learn')&&hasStudyBookmark(d,'flip')"),true);
+ assert.equal(run('newestBookmark(d).session.kind'),'flip');
+ assert.equal(run('d.progress.x.attempts'),7);
+ run('studyBookmarks.set(d.id,d.studySession);d.studySession=makeStudyBookmark(d,true)');
+ assert.equal(run('hasStudyBookmark(d)'),false);
+ assert.equal(run("hasStudyBookmark(d,'flip')"),false);
+});
+
+test('backups remap each mode resume point, history and shared card progress together',()=>{
+ const run=setup();
+ run(`
+  globalThis.crypto={randomUUID:()=>String(Math.random())};
+  d.id='deck';d.labels={};d.progress.x={state:'perfect',attempts:11};decks=[d];activeDeckId=d.id;
+  for(const mode of ['learn','all','review','flip','streak']){
+   session={kind:mode,queue:['x'],history:['x'],drafts:{name:mode+' draft'},shown:false};
+   stageStudyBookmark();
+  }
+  const imported=importDeckObject(JSON.parse(JSON.stringify(d)))[0];
+  const newId=imported.cards[0].id;
+ `);
+ for(const kind of ['learn','all','review','flip','streak']){
+  const payload=`newestBookmark(imported,'${kind}').session`;
+  assert.equal(run(`${payload}.queue[0]===newId && ${payload}.history[0]===newId`),true);
+  assert.equal(run(`${payload}.drafts.name`),kind+' draft');
+ }
+ assert.equal(run('imported.progress[newId].attempts'),11);
+});
+
+test('Cram retry feedback and waiting plans survive a mode switch and JSON backup',()=>{
+ const run=setup();
+ run(`
+  globalThis.crypto={randomUUID:()=>String(Math.random())};
+  d.id='deck';d.labels={};decks=[d];activeDeckId=d.id;
+  session=createCramSession(d,t+DAY,20,t);
+  session.cram.entries.x={weak:true,targets:{origin:['C']},due:t+5000};
+  feedback={fields:[{key:'origin',expected:'C',entered:'C',correct:true}]};
+  stageStudyBookmark();session={kind:'all',queue:['x'],drafts:{name:'other mode'}};
+  feedback=null;stageStudyBookmark();
+  const retry=restoredStudyState(d,newestBookmark(d,'cram'));
+ `);
+ assert.equal(run("retry.feedback.fields.map(f=>f.key).join()"),'origin');
+ assert.equal(run("retry.feedback.fields[0].entered"),'C');
+ run(`
+  session=retry.session;session.queue=[];stageStudyBookmark();
+  const imported=importDeckObject(JSON.parse(JSON.stringify(d)))[0];
+  const waiting=restoredStudyState(imported,newestBookmark(imported,'cram'));
+ `);
+ assert.equal(run("hasStudyBookmark(imported,'cram')"),true);
+ assert.equal(run("waiting.session.queue.length"),0);
+ assert.equal(run("waiting.session.cram.entries[imported.cards[0].id].targets.origin[0]"),'C');
+ assert.equal(run("newestBookmark(imported,'all').session.drafts.name"),'other mode');
+});
+
+test('Cram covers 90 unique cards before repeating, then retries only missed answer parts',()=>{
+ const run=setup();
+ run(`d.cards=Array.from({length:90},(_,i)=>({id:'c'+i,name:'A',action:'lift;rotate'})); const exam=t+DAY;
+  session=createCramSession(d,exam,120,t);
+  for(let i=0;i<90;i++){
+   const card=d.cards.find(card=>card.id===session.queue[0]);
+   if(session.history.includes(card.id))throw Error('Repeated before complete coverage');
+   const miss=i===0;
+   const fields=[{key:'name',expected:'A',correct:true},{key:'action',expected:'lift;rotate',correct:!miss,parts:[{expected:'lift',correct:true},{expected:'rotate',correct:!miss}]}];
+   recordReview(d,card,fields,t+(i+1)*2000);
+   advanceCram(d,card,fields,t+(i+1)*2000);
+  }`);
+ assert.equal(run('session.history.length'),90);
+ assert.equal(run('session.queue[0]'),run('session.history[0]'));
+ assert.deepEqual(JSON.parse(run('JSON.stringify(cramFieldTargets(session,d.cards[0]))')),{action:['rotate']});
+ run("advanceCram(d,d.cards[0],[{key:'action',expected:'rotate',correct:true}],t+182000)");
+ assert.ok(run("!session.cram.entries.c0.weak&&session.cram.entries.c0.followUp"));
+ assert.equal(run('session.correct'),90);
+});
+
+test('Cram stops for the time budget and resumes intact after backup ID remapping',()=>{
+ const run=setup();
+ run(`d.cards=[c,{id:'y',name:'E'}];session=createCramSession(d,t+DAY,1,t);
+  advanceCram(d,c,[{key:'name',expected:'A',correct:false}],t+61000);
+  const mapping={x:'xx',y:'yy'},deck2={...d,cards:[{...c,id:'xx'},{id:'yy',name:'E'}]};
+  const restored=restoreCramState(remapCramState(JSON.parse(JSON.stringify(session.cram)),mapping),deck2);`);
+ assert.equal(run('session.queue.length'),0);
+ assert.deepEqual(JSON.parse(run('JSON.stringify(restored.entries.xx.targets)')),{name:['A']});
+ run("session.cram=restored;resumeCramPlan(deck2,session,20,t+3600000)");
+ assert.equal(run('session.queue[0]'),'yy');
+});
+
+test('Cram schedules a delayed Perfect spot check using exam-time forgetting risk',()=>{
+ const run=setup();
+ run(`d.cards=['a','b','c'].map(id=>({id,name:id}));
+  d.cards.forEach(c=>{d.progress[c.id]={state:'perfect'}});
+  let at=0;priority=(deck,card,now)=>{at=now;return {a:0.1,b:0.9,c:0.3}[card.id]};
+  session=createCramSession(d,t+DAY,10,t);
+  for(let i=0;i<3;i++){const card=d.cards.find(c=>c.id===session.queue[0]);advanceCram(d,card,[{key:'name',correct:true}],t+i*2000)}
+ `);
+ assert.equal(run('session.queue.length'),0);
+ assert.equal(run('at'),run('t+DAY'));
+ run('resumeCramPlan(d,session,10,t+6*3600000)');
+ assert.equal(run('session.queue[0]'),'b');
+ run("advanceCram(d,d.cards[1],[{key:'name',expected:'b',correct:false}],t+6*3600000+1000)");
+ assert.ok(run('session.cram.entries.b.weak'));
+});
+
+test('Cram resume uses newer grades from another mode while keeping the open prompt',()=>{
+ const run=setup();
+ run(`
+  d.cards=[c,{id:'y',name:'E',action:'lift; rotate'}];
+  session=createCramSession(d,t+DAY,30,t);
+  for(const card of d.cards){
+   const parts=answerParts(card.action).map(expected=>({expected,correct:false}));
+   advanceCram(d,card,[{key:'action',expected:card.action,correct:false,parts}],t+1000);
+   recordReview(d,card,[{key:'action',expected:parts[0].expected,correct:true,parts:[{...parts[0],correct:true}]}],t+2000);
+  }
+  session.queue=['x'];
+  resumeCramPlan(d,session,undefined,t+3000);
+ `);
+ assert.equal(run("session.queue[0]"),'x');
+ assert.equal(run("session.cram.entries.x.targets.action.join()"),'B');
+ assert.equal(run("session.cram.entries.y.targets.action.join()"),'rotate');
+});
